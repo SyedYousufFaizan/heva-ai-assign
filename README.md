@@ -2,6 +2,8 @@
 
 Greedy decoding (no cache and KV cache) and greedy speculative decoding written directly on top of `model(...)` forward passes and `transformers.DynamicCache`. No `model.generate()`, no Hugging Face assisted generation, and no hosted APIs.
 
+**Code & Results Walkthrough Video:** https://youtu.be/2EtXeljThLs
+
 ## 1. Hardware, Setup, and Results
 
 - Hardware: Apple M4, 16 GB unified memory, PyTorch MPS (`mps`), Python 3.12 (`uv`), `transformers` 5.27.1
@@ -40,12 +42,14 @@ SPEC_DTYPE=float32 uv run pytest -v
 
 | Mode | Median Time | Throughput | Speedup | Exact Token Match |
 | :--- | ---: | ---: | ---: | :---: |
-| No KV Cache | 45.21s | 5.66 tok/s | 1.00x | True |
-| With KV Cache | 8.39s | 30.51 tok/s | 5.39x | True |
+| No KV Cache | 46.96s | 5.45 tok/s | 1.00x | True |
+| With KV Cache | 8.64s | 29.61 tok/s | 5.43x | True |
+
+At ~3.0 GB of `float16` weights, `29.61 tok/s` reads ~89 GB/s from unified memory (~74% of Apple M4's 120 GB/s peak bandwidth), confirming single-token decode is memory-bandwidth bound.
 
 ### Part 3: Exact Equality Test (`tests/test_exact_match.py`)
 
-All 20 prompts passed (`91.58s`) comparing `greedy_cached` against `speculative_decode(..., k=4)` at `max_new_tokens=64` in `float16` on M4 MPS.
+All 20 prompts passed (`92.49s`) comparing `greedy_cached` against `speculative_decode(..., k=4)` at `max_new_tokens=64` in `float16` on M4 MPS.
 
 No float16 divergence showed up across the 20 prompts here. Because 1-token greedy decode (matrix-vector) and `k+1`-token verification (matrix-matrix) can still round differently on near-tied logits on other GPUs or longer outputs, the test prints the exact first step and token ID if a mismatch happens, and supports `SPEC_DTYPE=float32` to separate float rounding from cache bugs.
 
@@ -55,21 +59,21 @@ Both models are warmed up before timing, `sync_device()` (`torch.mps.synchronize
 
 | Mode | Median Time | Throughput | Speedup vs Greedy | Acceptance Rate | Avg Tokens / Round |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| KV-Cached Greedy | 44.57s | 28.72 tok/s | 1.00x | - | 1.00 |
-| Speculative (`k=2`) | 33.28s | 38.46 tok/s | 1.34x | 71.9% | 2.44 |
-| Speculative (`k=4`) | 34.01s | 37.64 tok/s | 1.31x | 57.7% | 3.31 |
-| Speculative (`k=8`) | 42.39s | 30.20 tok/s | 1.05x | 39.5% | 4.16 |
+| KV-Cached Greedy | 43.96s | 29.12 tok/s | 1.00x | - | 1.00 |
+| Speculative (`k=2`) | 33.87s | 37.79 tok/s | 1.30x | 71.9% | 2.44 |
+| Speculative (`k=4`) | 34.22s | 37.41 tok/s | 1.28x | 57.7% | 3.31 |
+| Speculative (`k=8`) | 42.40s | 30.19 tok/s | 1.04x | 39.5% | 4.16 |
 
 #### Optional: Code Completion vs Open Chat (10 prompts each x 128 tokens, median of 3 runs)
 
 | Mode | Code: Speedup (tok/s) | Code: Accept | Open Chat: Speedup (tok/s) | Open Chat: Accept |
 | :--- | ---: | ---: | ---: | ---: |
-| KV-Cached Greedy | 1.00x (28.38) | - | 1.00x (28.56) | - |
-| Speculative (`k=2`) | 1.41x (39.91) | 87.3% | 1.25x (35.80) | 63.4% |
-| Speculative (`k=4`) | 1.43x (40.54) | 80.3% | 1.18x (33.81) | 48.4% |
-| Speculative (`k=8`) | 1.55x (44.11) | 68.8% | 0.88x (25.12) | 31.3% |
+| KV-Cached Greedy | 1.00x (29.22) | - | 1.00x (28.88) | - |
+| Speculative (`k=2`) | 1.43x (41.82) | 87.3% | 1.24x (35.68) | 63.4% |
+| Speculative (`k=4`) | 1.59x (46.36) | 80.3% | 1.16x (33.43) | 48.4% |
+| Speculative (`k=8`) | 1.56x (45.44) | 68.8% | 0.90x (25.86) | 31.3% |
 
-`Qwen2.5-0.5B` (24 layers) vs `1.5B` (28 layers) is only a 3x size gap, and eager PyTorch on MPS pays Python + Metal launch overhead on every serial draft call. On code completion, predictable syntax keeps acceptance high (`68.8%` even at `k=8`), so `k=8` hits `1.55x`. On open chat, the `0.5B` model diverges quickly (`31.3%` acceptance at `k=8`), making `k=8` slower than plain cached greedy (`0.88x`), while `k=2` stays fastest (`1.25x`). On the mixed prompt set, `k=2` and `k=4` are the sweet spot.
+`Qwen2.5-0.5B` (24 layers) vs `1.5B` (28 layers) is only a 3x size gap, and eager PyTorch on MPS pays Python + Metal launch overhead on every serial draft call. On code completion, predictable syntax keeps acceptance high (`80.3%` at `k=4`, `68.8%` at `k=8`), pushing `k=4` to `1.59x` (`46.36 tok/s`) and `k=8` to `1.56x`. On open chat, the `0.5B` model diverges quickly (`31.3%` acceptance at `k=8`), making `k=8` slower than plain cached greedy (`0.90x`), while `k=2` stays fastest (`1.24x`). On the mixed prompt set, `k=2` (`1.30x`) and `k=4` (`1.28x`) are the sweet spot.
 
 ## 2. Choices Made and Alternatives Considered
 
@@ -91,14 +95,10 @@ Both models are warmed up before timing, `sync_device()` (`torch.mps.synchronize
 
 1. Ragged acceptance lengths across a batch: with `batch_size > 1`, one user might accept 4 tokens while another accepts 0. Dense tensors cannot crop individual rows to different lengths without heavy padding and masking overhead. I would move to paged per-request KV blocks (PagedAttention, like vLLM/SGLang) with continuous iteration-level batching so each request advances and rolls back independently.
 2. KV cache memory fragmentation and OOM: `DynamicCache` grows by concatenating contiguous tensors per request, which fragments memory quickly across many concurrent prompts. I would switch to a pre-allocated fixed-size KV block pool plus prefix caching for shared system prompts.
-3. Compute-bound crossover at high batch sizes: speculative decoding helps when single-request decode is memory-bandwidth bound. At larger batch sizes `B`, verifying `B * (k + 1)` tokens becomes compute-bound and can run slower than standard decoding (similar to how `k=8` already dropped to `0.88x` on open chat). I would add an adaptive `k` scheduler that lowers or disables `k` based on active batch size and rolling acceptance rate, plus `torch.compile` / CUDA Graphs to remove Python kernel-launch overhead.
+3. Compute-bound crossover at high batch sizes: speculative decoding helps when single-request decode is memory-bandwidth bound. At larger batch sizes `B`, verifying `B * (k + 1)` tokens becomes compute-bound and can run slower than standard decoding (similar to how `k=8` already dropped to `0.90x` on open chat). I would add an adaptive `k` scheduler that lowers or disables `k` based on active batch size and rolling acceptance rate, plus `torch.compile` / CUDA Graphs to remove Python kernel-launch overhead.
 
 ## 5. Tools Used (Including AI)
 
 - Python 3.12, `uv`, PyTorch (MPS), Hugging Face `transformers`, and `pytest` for running Qwen2.5 locally, KV caching, tests, and benchmarks.
-- Hand-written core setup and greedy decoding: I wrote the model setup, both greedy decoding loops (`greedy_nocache` and `greedy_cached`), and the initial benchmark code by hand first to actually build my understanding of forward passes, logits, and KV caching (which is part of why I ran short on time for the video).
+- Hand-written core setup and greedy decoding: I wrote the model setup, both greedy decoding loops (`greedy_nocache` and `greedy_cached`), and the initial benchmark code by hand first to actually build my understanding of forward passes, logits, and KV caching.
 - Antigravity (Gemini): used for research on speculative decoding and KV-cache rollback, helping put together the speculative loop, pytest suite, and benchmark scripts, running and analyzing the benchmark results, and debugging the `transformers` v5 `crop()` error, prefill off-by-one bug, and GPU sync ordering. All tests and benchmarks ran locally on my Apple M4.
-
-## Missing Item
-
-- 5-10 minute walkthrough video: ran out of time before the 48-hour window to record it. All required code, tests (20/20 passing), benchmarks (including the optional code-vs-chat split), and this README are complete here, and I will follow up with the video link soon.
