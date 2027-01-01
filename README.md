@@ -95,7 +95,8 @@ Warmup runs execute before timing, `sync_device()` (`torch.mps.synchronize()` / 
 ## 5. Tools Used (Including AI)
 
 - **Python 3.12, `uv`, PyTorch (MPS), Hugging Face `transformers`, `pytest`** for running Qwen2.5 locally, KV caching, exact-match testing, and benchmarking.
-- **Antigravity (Gemini):** Used to understand how `model.generate()`, KV caching, and speculative decoding work from scratch, design the repo layout and cache-rollback invariant, draft the `speculative.py`, test, benchmark, and README files, and debug the `transformers` v5 `crop()` API error, prefill off-by-one bug, and GPU sync ordering. All tests and benchmarks were executed and verified locally on my Apple M4.
+- **Hand-written core setup & greedy decoding:** Wrote the model setup, greedy decoding loops (`greedy_nocache` and `greedy_cached`), and initial benchmark code by hand first to actually build intuition for how `model(...)` forward passes, logits, and KV caching work underneath (which is part of why the timeline got tight before recording the video).
+- **Antigravity (Gemini):** Used for conceptual research on speculative decoding and KV-cache rollback, helping structure the speculative decoding loop, pytest suite, and benchmark/eval scripts, running and analyzing the benchmark results, and debugging (`transformers` v5 `crop()` negative-offset error, prefill off-by-one bug, and GPU sync ordering). All tests and benchmarks ran and were verified locally on my Apple M4.
 
 ## Missing Item
 
